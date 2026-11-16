@@ -1182,6 +1182,47 @@ END:
     return NULL;
 }
 
+static int g_vkscm_fd = -1;
+
+static void report_service_status(uint32_t active)
+{
+    struct vkscm_service_status status;
+    int ret;
+
+    if (active == VKSCM_SERVICE_ACTIVE && g_vkscm_fd < 0) {
+        /* O_CLOEXEC: do not leak the fd into forked children (e.g. teleport or
+           popen shell), or the driver would not see vtz_proxy exit */
+        g_vkscm_fd = open(TC_TEECD_PRIVATE_DEV_NAME, O_RDWR | O_CLOEXEC);
+        if (g_vkscm_fd < 0) {
+            tloge("open %s failed, errno=%d\n", TC_TEECD_PRIVATE_DEV_NAME, errno);
+            return;
+        }
+    }
+    if (g_vkscm_fd < 0) {
+        return;
+    }
+
+    if (memset_s(&status, sizeof(status), 0, sizeof(status)) != 0) {
+        tloge("memset vkscm status failed\n");
+        return;
+    }
+    status.service = VKSCM_SERVICE_VTZ_PROXY;
+    status.active = active;
+    status.pid = (uint32_t)getpid();
+
+    ret = ioctl(g_vkscm_fd, TC_NS_CLIENT_IOCTL_REPORT_SERVICE_STATUS, &status);
+    if (ret != 0) {
+        tloge("report vtz_proxy status failed, ret=%d, errno=%d\n", ret, errno);
+        return;
+    }
+
+    /* closing the fd makes tzdriver mark vtz_proxy as deactive */
+    if (active == VKSCM_SERVICE_DEACTIVE) {
+        close(g_vkscm_fd);
+        g_vkscm_fd = -1;
+    }
+}
+
 int main() {
     int ret = 0;
     if (acquire_singleton_lock() != 0) { 
@@ -1206,6 +1247,9 @@ int main() {
     if (check_stat_serial_port_first())
         goto END1;
 
+    /* initialization is finished, report vtz_proxy status to tzdriver */
+    report_service_status(VKSCM_SERVICE_ACTIVE);
+
     while (1) {
         do_check_stat_serial_port();
         ret = safepoll(g_pollfd, serial_port_num, 2*1000);
@@ -1223,6 +1267,7 @@ int main() {
     }
 
 END1:
+    report_service_status(VKSCM_SERVICE_DEACTIVE);
     if (g_private_dev_fd > 0)
         close(g_private_dev_fd);
     thread_pool_destroy(&g_pool);

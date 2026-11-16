@@ -181,6 +181,25 @@ struct map_vcpu_info {
 #define TC_NS_CLIENT_IOCTL_TRANSLATE_GPA \
     _IOWR(TC_NS_CLIENT_IOC_MAGIC, 34, struct vm_gpa_info)
 
+enum VkscmServiceId {
+    VKSCM_SERVICE_TEECD = 0,
+    VKSCM_SERVICE_VTZ_PROXY = 1,
+    VKSCM_SERVICE_MAX,
+};
+
+#define VKSCM_SERVICE_DEACTIVE 0
+#define VKSCM_SERVICE_ACTIVE   1
+
+struct vkscm_service_status {
+    uint32_t service;
+    uint32_t active;
+    uint32_t pid;
+    uint32_t reserved;
+};
+
+#define TC_NS_CLIENT_IOCTL_REPORT_SERVICE_STATUS \
+    _IOWR(TC_NS_CLIENT_IOC_MAGIC, 35, struct vkscm_service_status)
+
 uint64_t vtz_translate_gpa(uint32_t cid, uint64_t gpa);
 
 TEEC_Result TEEC_CheckOperation(const TEEC_Operation *operation);
