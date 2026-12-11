@@ -986,7 +986,7 @@ static void translate_vm_addr(char *rd_buf, struct vm_file *vm_file)
 {
     uint32_t ui32_cmd = *(uint32_t *)(rd_buf + sizeof(uint32_t));
     struct_page_block *page_block;
-    uint32_t param_type, i, fragment_block_num;
+    uint32_t param_type, i, total_block_num;
     uint64_t gpa, hva;
     struct_packet_cmd_regagent *packet_cmd1;
     struct_packet_cmd_session * packet_cmd2;
@@ -1027,10 +1027,10 @@ static void translate_vm_addr(char *rd_buf, struct vm_file *vm_file)
                 do_vcpu_mapping(worker_attr_hva, vm_file);
             }
         }
-        fragment_block_num = packet_cmd2->total_fragment_block_num;
-        if (fragment_block_num) {
+        total_block_num = packet_cmd2->total_block_num;
+        if (total_block_num) {
             page_block = (struct_page_block *)((char *)packet_cmd2 + sizeof(struct_packet_cmd_session));
-            for(uint32_t j = 0; j < fragment_block_num; j++) {
+            for(uint32_t j = 0; j < total_block_num; j++) {
                 gpa= page_block[j].block.user_addr;
                 page_block[j].block.user_addr = vtz_translate_gpa(vm_file->cid, gpa);
                 if (!page_block[j].block.user_addr)
@@ -1050,10 +1050,10 @@ static void translate_vm_addr(char *rd_buf, struct vm_file *vm_file)
                 packet_cmd3->cliContext.params[i].memref.buffer_h_addr = (unsigned int)(hva >> H_OFFSET);
             }
         }
-        fragment_block_num = packet_cmd3->total_fragment_block_num;
-        if (fragment_block_num) {
+        total_block_num = packet_cmd3->total_block_num;
+        if (total_block_num) {
             page_block = (struct_page_block *)((char *)packet_cmd3 + sizeof(struct_packet_cmd_send_cmd));
-            for(uint32_t j = 0; j < fragment_block_num; j++) {
+            for(uint32_t j = 0; j < total_block_num; j++) {
                 gpa= page_block[j].block.user_addr;
                 page_block[j].block.user_addr = vtz_translate_gpa(vm_file->cid, gpa);
                 if (!page_block[j].block.user_addr)
