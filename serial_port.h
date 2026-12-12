@@ -34,6 +34,8 @@ struct serial_port_file {
     pthread_mutex_t lock;
     int sock;
     bool opened;
+    bool released;
+    bool reader_exited;
     int index;
     struct ListNode head;
     char *rd_buf;
@@ -51,4 +53,5 @@ void check_stat_serial_port();
 void do_check_stat_serial_port();
 int check_stat_serial_port_first();
 void release_vm_file(struct serial_port_file *serial_port, int i);
+bool serial_port_wait_reader(struct serial_port_file *serial_port);
 #endif

@@ -75,6 +75,11 @@ int serial_port_list_init()
         return -1;
     }
 
+    /* Non-blocking listen socket so the accept loop never blocks the main thread. */
+    int flags = fcntl(g_server_fd, F_GETFL, 0);
+    if (flags >= 0)
+        (void)fcntl(g_server_fd, F_SETFL, flags | O_NONBLOCK);
+
     tlogi("vsock server start to listen\n");
     return 0;
 
@@ -103,22 +108,24 @@ void serial_port_list_destroy()
 {
     struct serial_port_file *serial_port = NULL;
     struct serial_port_file *tmp = NULL;
+    struct ListNode local_head;
+    ListInit(&local_head);
+
     (void)pthread_mutex_lock(&g_serial_list.lock);
     LIST_FOR_EACH_ENTRY_SAFE(serial_port, tmp, &g_serial_list.head, head) {
-        if (serial_port->rd_buf) {
-            free(serial_port->rd_buf);
-            serial_port->rd_buf = NULL;
-        }
-        if (serial_port->opened) {
-            close(serial_port->sock);
-        }
         ListRemoveEntry(&serial_port->head);
-        (void)pthread_mutex_destroy(&serial_port->lock);
-        release_vm_file(serial_port, serial_port->index);
-        free(serial_port);
+        ListInsertTail(&local_head, &serial_port->head);
     }
     (void)pthread_mutex_unlock(&g_serial_list.lock);
-    (void)pthread_mutex_destroy(&g_serial_list.lock);
+
+    LIST_FOR_EACH_ENTRY_SAFE(serial_port, tmp, &local_head, head) {
+        ListRemoveEntry(&serial_port->head);
+        /* list_destroy only hands the node to release_vm_file(); the actual
+         * shutdown/wait/free is done by release_vm_file() and destroy_vm_file(). */
+        release_vm_file(serial_port, serial_port->index);
+    }
+    /* Keep g_serial_list.lock alive: a still-running destroy_vm_file may reach
+     * detach_serial_port() during process teardown. */
 }
 
 int send_to_vm(struct serial_port_file *serial_port, void *packet_rsp, size_t size_rsp)
@@ -141,23 +148,47 @@ int send_to_vm(struct serial_port_file *serial_port, void *packet_rsp, size_t si
     return ret;
 }
 
+bool serial_port_wait_reader(struct serial_port_file *serial_port)
+{
+    int wait_cnt = 0;
+    while (1) {
+        if (__atomic_load_n(&serial_port->reader_exited, __ATOMIC_SEQ_CST))
+            return true;
+        if (++wait_cnt >= 2000) {
+            tloge("wait reader exit timeout, index %d\n", serial_port->index);
+            return false;
+        }
+        usleep(5000);
+    }
+}
+
 void release_vm_file(struct serial_port_file *serial_port, int i)
 {
     if (!serial_port) {
         tloge("vm %d 's serial_port is null\n", i);
         return;
     }
-    if (serial_port->sock >= 0) {
-        shutdown(serial_port->sock, SHUT_RDWR);
-        close(serial_port->sock);
+    /* Make the release idempotent: reader thread, cleanup and signal handler may
+     * all reach here; a second destroy_vm_file would double free vm_file. */
+    if (__atomic_exchange_n(&serial_port->released, true, __ATOMIC_SEQ_CST))
+        return;
+    int fd = __atomic_exchange_n(&serial_port->sock, -1, __ATOMIC_SEQ_CST);
+    if (fd >= 0) {
+        (void)shutdown(fd, SHUT_RDWR);
+        close(fd);
     }
-    serial_port->sock = -1;
+    if (g_serial_array[i] == serial_port)
+        g_serial_array[i] = NULL;
     g_pollfd[i].fd = -1;
-    g_serial_array[i] = NULL;
     serial_port->opened = false;
     serial_port->offset = 0;
     if (serial_port->vm_file) {
-        thread_pool_submit(&g_pool, destroy_vm_file, (void *)(serial_port));
+        if (thread_pool_submit(&g_pool, destroy_vm_file, (void *)(serial_port)) != 0) {
+            /* Pool is shutting down and the task is dropped; run the full destroy
+             * synchronously so vm_file is detached from g_vm_list and unregistered. */
+            tloge("submit destroy_vm_file failed, destroy vm %d synchronously\n", i);
+            (void)destroy_vm_file(serial_port);
+        }
     }
 }
 
@@ -190,9 +221,10 @@ void do_check_stat_serial_port()
 
     if (pfd.revents & POLLIN) {
         struct sockaddr_vm addr;
-        socklen_t len = sizeof(addr);
+        socklen_t len;
 
         while(1) {
+            len = sizeof(addr);
             client_fd = accept(g_server_fd, (struct sockaddr*)&addr, &len);
             if (client_fd < 0) {
                 if (errno != EAGAIN && errno != EWOULDBLOCK)
@@ -207,23 +239,54 @@ void do_check_stat_serial_port()
                 return;
             }
             memset_s(serial_port, sizeof(struct serial_port_file), 0, sizeof(struct serial_port_file));
+            (void)pthread_mutex_init(&serial_port->lock, NULL);
             serial_port->sock = client_fd;
             if (set_serial_port_index(serial_port)) {
                 tloge("vm num upper limit\n");
                 close(client_fd);
+                (void)pthread_mutex_destroy(&serial_port->lock);
+                free(serial_port);
                 return;
             }
             serial_port->offset = 0;
             serial_port->rd_buf = (char *)malloc(BUF_LEN_MAX_RD);
+            if (!serial_port->rd_buf) {
+                tloge("alloc rd_buf failed\n");
+                close(client_fd);
+                g_pollfd[serial_port->index].fd = -1;
+                (void)pthread_mutex_destroy(&serial_port->lock);
+                free(serial_port);
+                return;
+            }
             memset(serial_port->rd_buf, 0x55, BUF_LEN_MAX_RD);
             serial_port->vm_file = create_vm_file(addr.svm_cid);
+            if (!serial_port->vm_file) {
+                tloge("create vm_file for cid %u failed\n", addr.svm_cid);
+                close(client_fd);
+                g_pollfd[serial_port->index].fd = -1;
+                if (serial_port->rd_buf)
+                    free(serial_port->rd_buf);
+                (void)pthread_mutex_destroy(&serial_port->lock);
+                free(serial_port);
+                return;
+            }
             g_serial_array[serial_port->index] = serial_port;
 
-            create_reader_thread(serial_port, serial_port->index);
-
+            /* Insert into the global list before starting the reader: if the
+             * reader fails immediately and calls release_vm_file(), the destroy
+             * path must be able to find and detach this node. */
             (void)pthread_mutex_lock(&g_serial_list.lock);
             ListInsertTail(&g_serial_list.head, &serial_port->head);
             (void)pthread_mutex_unlock(&g_serial_list.lock);
+
+            if (create_reader_thread(serial_port, serial_port->index) != 0) {
+                tloge("create reader for vm %d failed\n", serial_port->index);
+                /* No reader exists; mark it exited so release/destroy can
+                 * detach and free the node without waiting for a reader. */
+                __atomic_store_n(&serial_port->reader_exited, true, __ATOMIC_SEQ_CST);
+                release_vm_file(serial_port, serial_port->index);
+                return;
+            }
         }
     }
 }
