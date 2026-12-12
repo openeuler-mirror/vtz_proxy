@@ -84,7 +84,6 @@ int thread_pool_init(ThreadPool *pool)
     pthread_mutex_init(&pool->task_mutex, NULL);
     pthread_mutex_init(&pool->session_mutex, NULL);
     pthread_mutex_init(&pool->time_mutex, NULL);
-    pthread_mutex_init(&pool->busy_mutex, NULL);
     pthread_cond_init(&pool->queue_not_empty, NULL);
     pthread_cond_init(&pool->queue_not_full, NULL);
     for (int i = 0; i < THREAD_POOL_SIZE; i++) {
@@ -130,9 +129,7 @@ void restart_pool_thread(ThreadPool *pool, pthread_t tid)
         tloge("try to kill thread failed, ret %d\n", result);
         return;
     }
-    pthread_mutex_lock(&pool->busy_mutex);
-    pool->busy_cnt--;
-    pthread_mutex_unlock(&pool->busy_mutex);
+    __atomic_sub_fetch(&pool->busy_cnt, 1, __ATOMIC_SEQ_CST);
     replenish_thread_pool(pool, tid, name);
 }
 
@@ -173,24 +170,22 @@ void *thread_func(void *arg)
         Task task = pool->task_queue[pool->front];
         pool->front = (pool->front + 1) % TASK_QUEUE_SIZE;
         pool->task_cnt--;
+        /* Bump busy inside task_mutex so destroy observing task_cnt == 0 cannot
+         * miss a task that was just dequeued but not yet marked busy. */
+        __atomic_add_fetch(&pool->busy_cnt, 1, __ATOMIC_SEQ_CST);
         pthread_cond_broadcast(&pool->queue_not_full);
         pthread_mutex_unlock(&pool->task_mutex);
 
-        pthread_mutex_lock(&pool->busy_mutex);
-        pool->busy_cnt++;
         tlogv("start work, thread cnt: %d, task cnt: %d\n", pool->busy_cnt, pool->task_cnt);
         if (pool->task_args[index])
             free(pool->task_args[index]);
         pool->task_args[index] = task.arg;
-        pthread_mutex_unlock(&pool->busy_mutex);
 
         task.task_func(task.arg);
 
-        pthread_mutex_lock(&pool->busy_mutex);
-        pool->busy_cnt--;
+        __atomic_sub_fetch(&pool->busy_cnt, 1, __ATOMIC_SEQ_CST);
         pool->task_args[index] = NULL;
         tlogv("end work, thread cnt: %d, task cnt: %d\n", pool->busy_cnt, pool->task_cnt);
-        pthread_mutex_unlock(&pool->busy_mutex);
     }
 
     return NULL;
@@ -229,8 +224,8 @@ static void *deal_packet_thread(void *arg)
 
     CPU_SET_AFFINITY();
     while (!g_pool.destroying) {
-        if (!serial_port || !serial_port->rd_buf || serial_port->sock <= 0) {
-            tloge("serial_port ptr or rd_buf or fd is invalid\n");
+        if (!serial_port || !serial_port->rd_buf || !serial_port->vm_file || serial_port->sock <= 0) {
+            tloge("serial_port ptr or rd_buf or vm_file or fd is invalid\n");
             goto end;
         }
 
@@ -270,13 +265,23 @@ static void *deal_packet_thread(void *arg)
             }
             serial_port->vm_file->count++;
             pthread_mutex_unlock(&serial_port->vm_file->workers_lock);
-            thread_pool_submit(&g_pool, thread_entry, (void *)((uint64_t)packet));
+            if (thread_pool_submit(&g_pool, thread_entry, (void *)((uint64_t)packet)) != 0) {
+                tloge("submit thread_entry failed, pool is destroying\n");
+                pthread_mutex_lock(&serial_port->vm_file->workers_lock);
+                serial_port->vm_file->count--;
+                pthread_mutex_unlock(&serial_port->vm_file->workers_lock);
+                free(packet);
+                break;
+            }
         }
         serial_port->offset = offset;
     }
 
 end:
     if (serial_port) {
+        /* Mark reader as exiting before release so destroy_vm_file() may safely
+         * reclaim serial_port/rd_buf after this point. */
+        __atomic_store_n(&serial_port->reader_exited, true, __ATOMIC_SEQ_CST);
         tlogi("reader thread %d exited\n", serial_port->index);
         release_vm_file(serial_port, serial_port->index);
     } else {
@@ -289,24 +294,25 @@ int create_reader_thread(struct serial_port_file *serial_port, int i)
 {
     int ret;
     char name[THREAD_NAME_LEN] = {0};
-    if ((ret = pthread_create(&g_pool.reader_threads[i], NULL, deal_packet_thread, serial_port))) {
+    ret = pthread_create(&g_pool.reader_threads[i], NULL, deal_packet_thread, serial_port);
+    if (ret != 0) {
         tloge("create reader thread failed, ret is %d\n", ret);
-        return ret;
+        return -1;
     }
+    /* The reader exists from here on; name/detach failures are non-fatal. */
     sprintf(name, "reader_%d", i);
-    if ((ret = pthread_setname_np(g_pool.reader_threads[i], name))) {
+    ret = pthread_setname_np(g_pool.reader_threads[i], name);
+    if (ret != 0)
         tloge("set thread name failed, ret is %d\n", ret);
-        return ret;
-    }
-    if ((ret = pthread_detach(g_pool.reader_threads[i]))) {
-        tloge("thread detach failed\n");
-        return ret;
-    }
-    return ret;
+    ret = pthread_detach(g_pool.reader_threads[i]);
+    if (ret != 0)
+        tloge("thread detach failed, ret is %d\n", ret);
+    return 0;
 }
 
-/* Submit the task to the thread pool. */
-void thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg)
+/* Submit the task to the thread pool. Returns 0 on success, -1 if the pool is
+ * being destroyed and the task is dropped. */
+int thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg)
 {
     pthread_mutex_lock(&pool->task_mutex);
 
@@ -318,7 +324,7 @@ void thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg)
     /* If the thread pool is being destroyed, no longer accept new tasks. */
     if (pool->destroying) {
         pthread_mutex_unlock(&pool->task_mutex);
-        return;
+        return -1;
     }
 
     /* Add the task to the queue. */
@@ -331,6 +337,7 @@ void thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg)
     pthread_cond_signal(&pool->queue_not_empty);
 
     pthread_mutex_unlock(&pool->task_mutex);
+    return 0;
 }
 
 /* Destroy the thread pool. */
@@ -341,6 +348,24 @@ void thread_pool_destroy(ThreadPool *pool)
     pool->destroying = 1;	 
     pthread_mutex_unlock(&pool->task_mutex);
     pthread_cond_broadcast(&pool->queue_not_empty);
+
+    /* Workers are detached and keep draining the queue after destroying is set;
+     * wait until every queued/in-flight task is done so later cleanup (e.g.
+     * serial_port_list_destroy) cannot race with destroy_vm_file(). */
+    int wait_cnt = 0;
+    while (1) {
+        pthread_mutex_lock(&pool->task_mutex);
+        int task_cnt = pool->task_cnt;
+        pthread_mutex_unlock(&pool->task_mutex);
+        int busy_cnt = __atomic_load_n(&pool->busy_cnt, __ATOMIC_SEQ_CST);
+        if (task_cnt == 0 && busy_cnt == 0)
+            break;
+        if (++wait_cnt >= 2000) {
+            tloge("wait worker drain timeout, task_cnt %d busy_cnt %d\n", task_cnt, busy_cnt);
+            break;
+        }
+        usleep(5000);
+    }
     pthread_join(pool->admin_tid, NULL); 
 }
 

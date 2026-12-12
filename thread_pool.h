@@ -53,7 +53,6 @@ typedef struct {
     pthread_mutex_t task_mutex;               // Mutex
     pthread_mutex_t session_mutex;       // Mutex
     pthread_mutex_t time_mutex;          // Mutex
-    pthread_mutex_t busy_mutex;          // Mutex
     pthread_cond_t queue_not_empty;      // Condition variable
     pthread_cond_t queue_not_full;       // Condition variable
 } ThreadPool;
@@ -69,7 +68,7 @@ void *thread_func(void *arg);
 void *admin_thread(void *arg);
 int create_reader_thread(struct serial_port_file *serial_port, int i);
 int create_rebootmonitor_thread(struct serial_port_file *serial_port, int i);
-void thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg);
+int thread_pool_submit(ThreadPool *pool, void *(*task_func)(void *), void *arg);
 void replenish_thread_pool(ThreadPool *pool, pthread_t thd, char *name);
 void restart_pool_thread(ThreadPool *pool, pthread_t tid);
 void set_thread_session_id(ThreadPool *pool, pthread_t thd, unsigned int id);

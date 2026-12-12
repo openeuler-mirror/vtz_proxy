@@ -1075,13 +1075,30 @@ void *thread_entry(void *args)
     char *rd_buf = (char *)(args) + sizeof(vm_trace_data);
     ui32_cmd = *(uint32_t *)(rd_buf + sizeof(uint32_t));
 
+    if (!serial_port || !serial_port->vm_file) {
+        tloge("serial_port or vm_file is null when handling cmd %u\n", ui32_cmd);
+        if (args)
+            free(args);
+        return NULL;
+    }
     struct vm_file *vm_fp = serial_port->vm_file;
     struct worker *worker_p = (struct worker *)malloc(sizeof(struct worker));
+    if (!worker_p) {
+        tloge("malloc worker failed\n");
+        pthread_mutex_lock(&vm_fp->workers_lock);
+        vm_fp->count--;
+        pthread_mutex_unlock(&vm_fp->workers_lock);
+        if (args)
+            free(args);
+        return NULL;
+    }
     ListInit(&worker_p->head);
     pthread_mutex_lock(&vm_fp->workers_lock);
     worker_p->tid = pthread_self();
     ListInsertTail(&vm_fp->workers_head, &worker_p->head);
     if(vm_fp->is_destroying == true){
+        /* Must drop the lock before END: END locks workers_lock again. */
+        pthread_mutex_unlock(&vm_fp->workers_lock);
         goto END;
     }
     pthread_mutex_unlock(&vm_fp->workers_lock);
@@ -1268,10 +1285,10 @@ int main() {
 
 END1:
     report_service_status(VKSCM_SERVICE_DEACTIVE);
-    if (g_private_dev_fd > 0)
-        close(g_private_dev_fd);
     thread_pool_destroy(&g_pool);
 END2:
     serial_port_list_destroy();
+	if (g_private_dev_fd > 0)
+        close(g_private_dev_fd);
     return 0;
 }

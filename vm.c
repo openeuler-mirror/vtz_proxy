@@ -13,6 +13,10 @@
 extern ThreadPool g_pool;
 extern TimeOut g_time_out[THREAD_POOL_SIZE];
 extern int g_private_dev_fd;
+extern struct serial_port_list g_serial_list;
+
+#define VM_DESTROY_WAIT_MAX_CNT 2000
+#define VM_DESTROY_WAIT_INTERVAL_US 5000
 
 LIST_DECLARE(g_vm_list);
 pthread_mutex_t g_mutex_vm = PTHREAD_MUTEX_INITIALIZER;
@@ -236,11 +240,12 @@ static void unregister_nsid_vmid(struct vm_file * vm_file)
     return;
 }
 
-void wakeup_thread(struct vm_file * vm_file) {
+bool wakeup_thread(struct vm_file * vm_file) {
     struct ListNode *ptr = NULL;
     struct ListNode *n = NULL;
     struct worker *worker_p = NULL;
     int result = -1;
+    int wait_cnt = 0;
     do {
         pthread_mutex_lock(&vm_file->workers_lock);
         if (!LIST_EMPTY(&vm_file->workers_head)) {
@@ -255,11 +260,35 @@ void wakeup_thread(struct vm_file * vm_file) {
         }
         if (vm_file->count == 0) {
             pthread_mutex_unlock(&vm_file->workers_lock);
-		    break;
-	    }
+            return true;
+        }
+        unsigned long busy = vm_file->count;
         pthread_mutex_unlock(&vm_file->workers_lock);
-        usleep(5000);
+        if (++wait_cnt >= VM_DESTROY_WAIT_MAX_CNT) {
+            tloge("vmpid %u still has %lu busy workers after wait, give up freeing to avoid UAF\n",
+                vm_file->vmpid, busy);
+            return false;
+        }
+        usleep(VM_DESTROY_WAIT_INTERVAL_US);
     } while(1);
+}
+
+static void detach_serial_port(struct serial_port_file *serial_port)
+{
+    struct ListNode *ptr = NULL;
+    struct serial_port_file *port = NULL;
+
+    pthread_mutex_lock(&g_serial_list.lock);
+    if (!LIST_EMPTY(&g_serial_list.head)) {
+        LIST_FOR_EACH(ptr, &g_serial_list.head) {
+            port = CONTAINER_OF(ptr, struct serial_port_file, head);
+            if (port == serial_port) {
+                ListRemoveEntry(&serial_port->head);
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_serial_list.lock);
 }
 
 void *destroy_vm_file(void *args)
@@ -275,22 +304,47 @@ void *destroy_vm_file(void *args)
     pthread_mutex_lock(&vm_file->workers_lock);
     vm_file->is_destroying = true;
     pthread_mutex_unlock(&vm_file->workers_lock);
-    wakeup_thread(vm_file);
+    bool quiesced = wakeup_thread(vm_file);
+    /* A detached reader may still be running when release is triggered from an
+     * external path (e.g. signal cleanup); wait it out before freeing memory. */
+    bool reader_done = serial_port_wait_reader(serial_port);
 
     pthread_mutex_lock(&vm_file->fd_lock);
     if (!LIST_EMPTY(&vm_file->fds_head)) {
         LIST_FOR_EACH_SAFE(ptr, n, &vm_file->fds_head) {
             fd_p = CONTAINER_OF(ptr, struct fd_file, head);
+            ListRemoveEntry(&fd_p->head);
             do_remove_fd(fd_p);
         }
     }
     pthread_mutex_unlock(&vm_file->fd_lock);
+
+    /* Always unregister the vmid/nsid mapping, even if some worker is stuck. */
     unregister_nsid_vmid(vm_file);
+
+    /* Remove from global serial list first so no one can reach it again. */
+    detach_serial_port(serial_port);
+
+    if (!quiesced || !reader_done) {
+        /* Workers/reader may still dereference vm_file/serial_port, keep them alive. */
+        tloge("vmpid %u destroy timeout, quiesced %d reader_done %d, skip freeing\n",
+            vm_file->vmpid, quiesced, reader_done);
+        return NULL;
+    }
+
+    serial_port->vm_file = NULL;
+    serial_port->sock = -1;
+    serial_port->opened = false;
+    if (serial_port->rd_buf) {
+        free(serial_port->rd_buf);
+        serial_port->rd_buf = NULL;
+    }
     pthread_mutex_lock(&g_mutex_vm);
     ListRemoveEntry(&(vm_file->head));
     free(vm_file);
-    serial_port->vm_file = NULL;
     pthread_mutex_unlock(&g_mutex_vm);
+    pthread_mutex_destroy(&serial_port->lock);
+    free(serial_port);
     return NULL;
 }
 
