@@ -916,6 +916,7 @@ static void vtz_register_nsid_vmid(struct_packet_cmd_open_tzd *packet_cmd,
     packet_rsp.seq_num = packet_cmd->seq_num + 1;
     packet_rsp.packet_size = sizeof(packet_rsp);
     packet_rsp.vmid = serial_port->vm_file->vmpid;
+    serial_port->vm_file->nsid = packet_cmd->nsid;
 
     pthread_mutex_lock(&g_private_fd_lock);
     if (!g_private_dev_fd) {
@@ -947,7 +948,6 @@ static void vtz_register_nsid_vmid(struct_packet_cmd_open_tzd *packet_cmd,
             serial_port->vm_file->vmpid, packet_cmd->nsid, ret, serial_port);
         goto END;
     }
-    serial_port->vm_file->nsid = packet_cmd->nsid;
 
     ret = register_teleport(serial_port->vm_file->vmpid);
     if (ret != 0) {
